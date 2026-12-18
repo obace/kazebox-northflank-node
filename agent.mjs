@@ -25,6 +25,8 @@ const BIN_DIR = path.join(WORK_DIR, 'bin');
 const DRIVE_PORT = Number(process.env.DRIVE_PORT || 18080);
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 4000);
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 60000);
+const STALL_TIMEOUT_MS = Number(process.env.STALL_TIMEOUT_MS || 15 * 60_000);
+const FETCH_READ_TIMEOUT_MS = Number(process.env.FETCH_READ_TIMEOUT_MS || 60_000);
 const AGENT_VERSION = '0.4.0';
 
 if (!API_URL || !NODE_ID || !NODE_TOKEN) {
@@ -944,6 +946,8 @@ async function downloadWithAria2(task, taskDir, abortCtrl, sourceUrl = task.sour
   }
   const args = [
     '--dir', taskDir,
+    '--connect-timeout=30',
+    '--timeout=60',
     '--max-connection-per-server=8',
     '--split=8',
     '--min-split-size=4M',
@@ -977,12 +981,23 @@ async function downloadWithAria2(task, taskDir, abortCtrl, sourceUrl = task.sour
 
   let lastReport = Date.now();
   let lastDiskBytes = 0;
+  let lastProgressBytes = 0;
+  let lastProgressAt = Date.now();
   const checkTimer = setInterval(async () => {
     try {
       const files = await collectFiles(taskDir);
       const diskBytes = files.reduce((s, f) => s + f.size, 0);
       const downloadedBytes = Math.max(diskBytes, ariaDoneBytes);
       const totalBytes = Math.max(ariaTotalBytes, downloadedBytes);
+      if (downloadedBytes > lastProgressBytes) {
+        lastProgressBytes = downloadedBytes;
+        lastProgressAt = Date.now();
+      } else if (Date.now() - lastProgressAt >= STALL_TIMEOUT_MS) {
+        abortCtrl.abort(
+          new Error(`下载长时间无实质进展（超过 ${Math.round(STALL_TIMEOUT_MS / 60000)} 分钟无字节增长），已自动终止`)
+        );
+        return;
+      }
       if (enforceQuota && (task.maxAllowedBytes <= 0 || totalBytes > task.maxAllowedBytes)) {
         abortCtrl.abort(new Error('Downloaded size exceeded allowed quota'));
         return;
@@ -1060,11 +1075,43 @@ async function downloadWithNodeFetch(task, taskDir, abortCtrl) {
   let downloadedBytes = 0;
   let lastBytes = 0;
   let lastReport = Date.now();
+  let lastDataAt = Date.now();
+  let stallCheckBusy = false;
+
+  const watchdog = setInterval(async () => {
+    if (stallCheckBusy || abortCtrl.signal.aborted) return;
+    const now = Date.now();
+    if (now - lastDataAt >= FETCH_READ_TIMEOUT_MS) {
+      abortCtrl.abort(new Error(`下载连接超时（超过 ${Math.round(FETCH_READ_TIMEOUT_MS / 1000)} 秒未收到数据）`));
+      return;
+    }
+    if (now - lastReport >= 4000) {
+      stallCheckBusy = true;
+      try {
+        lastReport = now;
+        const prog = await apiPost(`/api/agent/tasks/${task.id}/progress`, {
+          status: 'downloading',
+          phaseDetail: downloadedBytes > 0 ? '节点拉取中' : '正在连接源站',
+          fileName,
+          totalBytes: Math.max(totalBytes, downloadedBytes),
+          downloadedBytes,
+          speedBps: 0,
+        });
+        if (prog.cancelled) {
+          abortCtrl.abort(new Error('Cancelled by user'));
+        }
+      } catch {
+      } finally {
+        stallCheckBusy = false;
+      }
+    }
+  }, 4000);
 
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      lastDataAt = Date.now();
       downloadedBytes += value.byteLength;
       if (enforceQuota && (task.maxAllowedBytes <= 0 || downloadedBytes > task.maxAllowedBytes)) {
         throw new Error('File exceeded allowed quota during transfer');
@@ -1090,6 +1137,7 @@ async function downloadWithNodeFetch(task, taskDir, abortCtrl) {
       }
     }
   } finally {
+    clearInterval(watchdog);
     writer.end();
     await new Promise((r) => writer.on('finish', r));
   }
