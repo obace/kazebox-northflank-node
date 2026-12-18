@@ -23,11 +23,12 @@ const DRIVE_DIR = path.join(WORK_DIR, 'drive');
 const TMP_DIR = path.join(WORK_DIR, 'tmp');
 const BIN_DIR = path.join(WORK_DIR, 'bin');
 const DRIVE_PORT = Number(process.env.DRIVE_PORT || 18080);
-const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 4000);
+const POLL_FALLBACK_WS_MS = Number(process.env.POLL_INTERVAL_MS || 60000);
+const POLL_FALLBACK_OFFLINE_MS = Number(process.env.POLL_OFFLINE_INTERVAL_MS || 10000);
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 60000);
 const STALL_TIMEOUT_MS = Number(process.env.STALL_TIMEOUT_MS || 15 * 60_000);
 const FETCH_READ_TIMEOUT_MS = Number(process.env.FETCH_READ_TIMEOUT_MS || 60_000);
-const AGENT_VERSION = '0.4.0';
+const AGENT_VERSION = '0.5.0';
 
 if (!API_URL || !NODE_ID || !NODE_TOKEN) {
   console.error('[agent] Missing required env vars: API_URL, NODE_ID, NODE_TOKEN');
@@ -355,9 +356,9 @@ async function sendHeartbeat() {
   }
 }
 
-// Adaptive WebSocket probe push (1.5s when browser watchers are open, 15s when idle)
+// Adaptive WebSocket probe push (3s when browser watchers are open, 60s when idle) + instant task wakeup
 let probeWs = null;
-let probeIntervalMs = 15000;
+let probeIntervalMs = 60000;
 let probeTimer = null;
 
 function scheduleProbePush() {
@@ -397,11 +398,16 @@ async function connectProbeWs() {
       try {
         ws.send(JSON.stringify({ type: 'metrics', ...latestMetrics }));
       } catch {}
+      scheduleNextPoll(0);
     });
 
     ws.addEventListener('message', async (ev) => {
       try {
         const msg = JSON.parse(String(ev.data));
+        if (msg.type === 'wake_poll') {
+          scheduleNextPoll(0);
+          return;
+        }
         if (msg.type === 'cadence' && Number(msg.intervalMs) >= 1000) {
           probeIntervalMs = Number(msg.intervalMs);
           scheduleProbePush();
@@ -1299,25 +1305,60 @@ async function runTask(task) {
     if (existsSync(taskDir)) {
       await fs.rm(taskDir, { recursive: true, force: true }).catch(() => {});
     }
-  }
-}
-
-async function pollLoop() {
-  if (activeTasks.size < maxConcurrency) {
-    try {
-      const res = await apiPost('/api/agent/poll', {
-        activeTaskIds: Array.from(activeTasks.keys()),
-      });
-      if (res.task) {
-        runTask(res.task);
-      }
-    } catch (err) {
-      console.warn('[poll]', err.message);
+    if (activeTasks.size < maxConcurrency) {
+      scheduleNextPoll(150);
     }
   }
 }
 
-console.log(`[agent] KazeBox Agent v${AGENT_VERSION} starting (aria2c=${HAS_ARIA2}, drive=${driveEnabled})`);
+let pollTimer = null;
+let pollInFlight = false;
+let pollRetryNeeded = false;
+
+function scheduleNextPoll(delayMs) {
+  const wait =
+    typeof delayMs === 'number'
+      ? Math.max(0, delayMs)
+      : probeWs && probeWs.readyState === 1
+        ? POLL_FALLBACK_WS_MS
+        : POLL_FALLBACK_OFFLINE_MS;
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => {
+    void pollLoop();
+  }, wait);
+}
+
+async function pollLoop() {
+  if (pollInFlight) {
+    pollRetryNeeded = true;
+    return;
+  }
+  pollInFlight = true;
+  let claimedTask = false;
+  try {
+    if (activeTasks.size < maxConcurrency) {
+      const res = await apiPost('/api/agent/poll', {
+        activeTaskIds: Array.from(activeTasks.keys()),
+      });
+      if (res.task) {
+        claimedTask = true;
+        runTask(res.task);
+      }
+    }
+  } catch (err) {
+    console.warn('[poll]', err.message);
+  } finally {
+    pollInFlight = false;
+    if (pollRetryNeeded || (claimedTask && activeTasks.size < maxConcurrency)) {
+      pollRetryNeeded = false;
+      scheduleNextPoll(200);
+    } else {
+      scheduleNextPoll();
+    }
+  }
+}
+
+console.log(`[agent] FlashBox Agent v${AGENT_VERSION} starting (aria2c=${HAS_ARIA2}, drive=${driveEnabled})`);
 await fs.mkdir(TMP_DIR, { recursive: true });
 if (driveEnabled) {
   await fs.mkdir(DRIVE_DIR, { recursive: true });
@@ -1329,7 +1370,7 @@ setInterval(sampleSystemMetrics, 1000);
 connectProbeWs();
 scheduleProbePush();
 setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
-setInterval(pollLoop, POLL_INTERVAL_MS);
+scheduleNextPoll(200);
 setInterval(() => {
   if (driveEnabled) cleanupOrphanDriveUploads(DRIVE_DIR).catch(() => {});
 }, 3600_000);
