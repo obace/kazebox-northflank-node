@@ -28,7 +28,7 @@ const POLL_FALLBACK_OFFLINE_MS = Number(process.env.POLL_OFFLINE_INTERVAL_MS || 
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 60000);
 const STALL_TIMEOUT_MS = Number(process.env.STALL_TIMEOUT_MS || 15 * 60_000);
 const FETCH_READ_TIMEOUT_MS = Number(process.env.FETCH_READ_TIMEOUT_MS || 60_000);
-const AGENT_VERSION = '0.5.0';
+const AGENT_VERSION = '0.6.0';
 
 if (!API_URL || !NODE_ID || !NODE_TOKEN) {
   console.error('[agent] Missing required env vars: API_URL, NODE_ID, NODE_TOKEN');
@@ -38,6 +38,7 @@ if (!API_URL || !NODE_ID || !NODE_TOKEN) {
 const NODE_TOKEN_HASH = crypto.createHash('sha256').update(NODE_TOKEN).digest('hex');
 let driveSecret = NODE_TOKEN_HASH;
 const HAS_ARIA2 = spawnSync('which', ['aria2c'], { stdio: 'ignore' }).status === 0;
+const HAS_STDBUF = spawnSync('which', ['stdbuf'], { stdio: 'ignore' }).status === 0;
 let maxConcurrency = 2;
 let allowBt = false;
 let driveEnabled = process.env.DRIVE_ENABLED === '1' || process.env.DRIVE_ENABLED === 'true';
@@ -940,16 +941,33 @@ async function collectFiles(dir, baseDir = dir) {
 function parseAria2Bytes(val, unit) {
   const n = Number(val || 0);
   if (!Number.isFinite(n)) return 0;
+  const u = String(unit || '').toLowerCase();
   const mul =
-    unit === 'GiB' ? 1024 ** 3 : unit === 'MiB' ? 1024 ** 2 : unit === 'KiB' ? 1024 : 1;
+    u === 'gib' || u === 'gb'
+      ? 1024 ** 3
+      : u === 'mib' || u === 'mb'
+        ? 1024 ** 2
+        : u === 'kib' || u === 'kb'
+          ? 1024
+          : 1;
   return Math.round(n * mul);
 }
+
+const PUBLIC_MAGNET_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://tracker.moeking.me:6969/announce',
+  'https://tracker.tamersunion.org:443/announce',
+].join(',');
 
 async function downloadWithAria2(task, taskDir, abortCtrl, sourceUrl = task.sourceUrl) {
   const enforceQuota = task.storageTarget !== 'node';
   if (enforceQuota && task.maxAllowedBytes <= 0) {
     throw new Error('Remaining quota is 0 bytes');
   }
+  const isBt = task.sourceType === 'magnet' || task.sourceType === 'torrent';
   const args = [
     '--dir', taskDir,
     '--connect-timeout=30',
@@ -959,12 +977,22 @@ async function downloadWithAria2(task, taskDir, abortCtrl, sourceUrl = task.sour
     '--min-split-size=4M',
     '--seed-time=0',
     '--bt-stop-timeout=1200',
+    '--enable-dht=true',
+    '--bt-enable-lpd=true',
+    '--enable-peer-exchange=true',
+    '--bt-max-peers=80',
     '--summary-interval=2',
     '--console-log-level=notice',
     '--allow-overwrite=true',
-    sourceUrl,
   ];
-  const child = spawn('aria2c', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  if (task.sourceType === 'magnet') {
+    args.push(`--bt-tracker=${PUBLIC_MAGNET_TRACKERS}`);
+  }
+  args.push(sourceUrl);
+
+  const cmd = HAS_STDBUF ? 'stdbuf' : 'aria2c';
+  const cmdArgs = HAS_STDBUF ? ['-oL', '-eL', 'aria2c', ...args] : args;
+  const child = spawn(cmd, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
 
   const onAbort = () => child.kill('SIGTERM');
   abortCtrl.signal.addEventListener('abort', onAbort, { once: true });
@@ -972,18 +1000,42 @@ async function downloadWithAria2(task, taskDir, abortCtrl, sourceUrl = task.sour
   let ariaTotalBytes = 0;
   let ariaDoneBytes = 0;
   let ariaSpeedBps = 0;
+  let ariaConnections = 0;
+  let ariaSeeders = 0;
+  let isMetadataLine = false;
 
-  child.stdout.on('data', (d) => {
-    const text = d.toString();
-    const m = /([\d.]+)(B|KiB|MiB|GiB)\/([\d.]+)(B|KiB|MiB|GiB).*?DL:([\d.]+)(B|KiB|MiB|GiB)/i.exec(
-      text
-    );
-    if (m) {
-      ariaDoneBytes = parseAria2Bytes(m[1], m[2]);
-      ariaTotalBytes = parseAria2Bytes(m[3], m[4]);
-      ariaSpeedBps = parseAria2Bytes(m[5], m[6]);
+  const parseAriaChunk = (chunkText) => {
+    const lines = chunkText.split(/[\r\n]+/);
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      if (/\[METADATA\]/i.test(line)) {
+        isMetadataLine = true;
+      }
+      const cnMatch = /\bCN:(\d+)/i.exec(line);
+      if (cnMatch) ariaConnections = Number(cnMatch[1] || 0);
+      const sdMatch = /\bSD:(\d+)/i.exec(line);
+      if (sdMatch) ariaSeeders = Number(sdMatch[1] || 0);
+
+      const m =
+        /([\d.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)\s*\/\s*([\d.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB).*?DL:\s*([\d.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)/i.exec(
+          line
+        );
+      if (m) {
+        const done = parseAria2Bytes(m[1], m[2]);
+        const tot = parseAria2Bytes(m[3], m[4]);
+        const spd = parseAria2Bytes(m[5], m[6]);
+        // Avoid recording tiny 16KiB metadata size as real payload total if payload hasn't started
+        if (!(isMetadataLine && tot > 0 && tot < 512 * 1024 && ariaDoneBytes === 0)) {
+          ariaDoneBytes = done;
+          ariaTotalBytes = tot;
+          ariaSpeedBps = spd;
+          if (tot >= 512 * 1024) isMetadataLine = false;
+        }
+      }
     }
-  });
+  };
+
+  child.stdout.on('data', (d) => parseAriaChunk(d.toString()));
 
   let lastReport = Date.now();
   let lastDiskBytes = 0;
@@ -1012,15 +1064,34 @@ async function downloadWithAria2(task, taskDir, abortCtrl, sourceUrl = task.sour
       if (now - lastReport >= 2000) {
         const elapsedSec = Math.max(0.2, (now - lastReport) / 1000);
         const fallbackSpeed = Math.round(Math.max(0, diskBytes - lastDiskBytes) / elapsedSec);
+        const speedBps = ariaSpeedBps || fallbackSpeed;
         lastDiskBytes = diskBytes;
         lastReport = now;
+
+        let phaseDetail = '直链高速拉取中';
+        if (isBt) {
+          if (totalBytes <= 0 && downloadedBytes <= 0) {
+            phaseDetail =
+              ariaConnections > 0 || ariaSeeders > 0
+                ? `正在解析磁力元数据（连接 ${ariaConnections} · 做种 ${ariaSeeders}）`
+                : '正在通过 DHT/Tracker 寻找做种节点...';
+          } else {
+            phaseDetail =
+              ariaConnections > 0 || ariaSeeders > 0
+                ? `BT 拉取中（连接 ${ariaConnections} · 做种 ${ariaSeeders}）`
+                : 'BT 分片拉取中';
+          }
+        } else if (totalBytes <= 0 && downloadedBytes <= 0) {
+          phaseDetail = '正在向源站发起下载连接...';
+        }
+
         const prog = await apiPost(`/api/agent/tasks/${task.id}/progress`, {
           status: 'downloading',
-          phaseDetail: 'aria2c 下载中',
+          phaseDetail,
           fileName: files[0]?.relativePath || '',
           totalBytes,
           downloadedBytes,
-          speedBps: ariaSpeedBps || fallbackSpeed,
+          speedBps,
         });
         if (prog.cancelled) abortCtrl.abort(new Error('Cancelled by user'));
       }
@@ -1030,7 +1101,9 @@ async function downloadWithAria2(task, taskDir, abortCtrl, sourceUrl = task.sour
   await new Promise((resolve, reject) => {
     let stderr = '';
     child.stderr.on('data', (d) => {
-      stderr += d.toString();
+      const s = d.toString();
+      stderr += s;
+      parseAriaChunk(s);
     });
     child.on('exit', (code) => {
       clearInterval(checkTimer);
