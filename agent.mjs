@@ -28,7 +28,7 @@ const POLL_FALLBACK_OFFLINE_MS = Number(process.env.POLL_OFFLINE_INTERVAL_MS || 
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 60000);
 const STALL_TIMEOUT_MS = Number(process.env.STALL_TIMEOUT_MS || 15 * 60_000);
 const FETCH_READ_TIMEOUT_MS = Number(process.env.FETCH_READ_TIMEOUT_MS || 60_000);
-const AGENT_VERSION = '0.6.0';
+const AGENT_VERSION = '0.7.0';
 
 if (!API_URL || !NODE_ID || !NODE_TOKEN) {
   console.error('[agent] Missing required env vars: API_URL, NODE_ID, NODE_TOKEN');
@@ -953,40 +953,124 @@ function parseAria2Bytes(val, unit) {
   return Math.round(n * mul);
 }
 
-const PUBLIC_MAGNET_TRACKERS = [
+const TRACKERS_CACHE_FILE = path.join(WORK_DIR, 'trackers.txt');
+const TRACKERS_TTL_MS = 24 * 3600 * 1000;
+const PUBLIC_MAGNET_TRACKERS_FALLBACK = [
   'udp://tracker.opentrackr.org:1337/announce',
+  'https://tracker.opentrackr.org:443/announce',
   'udp://open.stealth.si:80/announce',
   'udp://tracker.torrent.eu.org:451/announce',
   'udp://exodus.desync.com:6969/announce',
-  'udp://tracker.moeking.me:6969/announce',
+  'udp://tracker.bittor.pw:1337/announce',
+  'udp://open.demonii.com:1337/announce',
+  'udp://tracker.openbittorrent.com:6969/announce',
+  'udp://explodie.org:6969/announce',
+  'udp://tracker1.bt.moack.co.kr:80/announce',
+  'udp://tracker2.dler.org:80/announce',
+  'udp://tracker.theoks.net:6969/announce',
+  'udp://bt1.archive.org:6969/announce',
+  'udp://bt2.archive.org:6969/announce',
+  'udp://tracker.tryhackx.org:6969/announce',
+  'udp://p4p.arenabg.com:1337/announce',
+  'udp://tracker.srv00.com:6969/announce',
   'https://tracker.tamersunion.org:443/announce',
+  'https://tracker.gbitt.info:443/announce',
+  'https://tracker.loligirl.cn:443/announce',
+  'http://tracker.bt4g.com:2095/announce',
+  'http://tracker.mywaifu.best:6969/announce',
 ].join(',');
+
+async function loadEffectiveMagnetTrackers() {
+  try {
+    if (existsSync(TRACKERS_CACHE_FILE)) {
+      const st = await fs.stat(TRACKERS_CACHE_FILE).catch(() => null);
+      if (st && Date.now() - st.mtimeMs < TRACKERS_TTL_MS) {
+        const cached = (await fs.readFile(TRACKERS_CACHE_FILE, 'utf8')).trim();
+        if (cached) return cached;
+      }
+    }
+    const sources = [
+      'https://cf.trackerslist.com/best_aria2.txt',
+      'https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt',
+    ];
+    for (const url of sources) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(4500) });
+        if (!res.ok) continue;
+        const text = await res.text();
+        const list = text
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter((s) => /^(udp|https?|wss?):\/\/\S+$/i.test(s))
+          .slice(0, 45);
+        if (list.length >= 5) {
+          const joined = list.join(',');
+          await fs.mkdir(WORK_DIR, { recursive: true });
+          await fs.writeFile(TRACKERS_CACHE_FILE, joined, 'utf8').catch(() => {});
+          return joined;
+        }
+      } catch {}
+    }
+    if (existsSync(TRACKERS_CACHE_FILE)) {
+      const stale = (await fs.readFile(TRACKERS_CACHE_FILE, 'utf8')).trim();
+      if (stale) return stale;
+    }
+  } catch {}
+  return PUBLIC_MAGNET_TRACKERS_FALLBACK;
+}
 
 async function downloadWithAria2(task, taskDir, abortCtrl, sourceUrl = task.sourceUrl) {
   const enforceQuota = task.storageTarget !== 'node';
   if (enforceQuota && task.maxAllowedBytes <= 0) {
     throw new Error('Remaining quota is 0 bytes');
   }
+  await fs.mkdir(WORK_DIR, { recursive: true });
   const isBt = task.sourceType === 'magnet' || task.sourceType === 'torrent';
   const args = [
     '--dir', taskDir,
-    '--connect-timeout=30',
+    '--file-allocation=none',
+    '--disk-cache=32M',
+    '--async-dns=true',
+    '--connect-timeout=25',
     '--timeout=60',
-    '--max-connection-per-server=8',
-    '--split=8',
-    '--min-split-size=4M',
-    '--seed-time=0',
-    '--bt-stop-timeout=1200',
-    '--enable-dht=true',
-    '--bt-enable-lpd=true',
-    '--enable-peer-exchange=true',
-    '--bt-max-peers=80',
+    '--max-tries=5',
+    '--retry-wait=3',
     '--summary-interval=2',
     '--console-log-level=notice',
     '--allow-overwrite=true',
+    '--auto-file-renaming=false',
   ];
-  if (task.sourceType === 'magnet') {
-    args.push(`--bt-tracker=${PUBLIC_MAGNET_TRACKERS}`);
+  if (isBt) {
+    args.push(
+      '--seed-time=0',
+      '--bt-detach-seed-only=true',
+      '--bt-stop-timeout=1200',
+      '--enable-dht=true',
+      '--enable-dht6=true',
+      `--dht-file-path=${path.join(WORK_DIR, 'dht.dat')}`,
+      `--dht-file-path6=${path.join(WORK_DIR, 'dht6.dat')}`,
+      '--dht-entry-point=dht.transmissionbt.com:6881',
+      '--dht-entry-point6=dht.transmissionbt.com:6881',
+      '--bt-enable-lpd=true',
+      '--enable-peer-exchange=true',
+      '--listen-port=6881-6999',
+      '--dht-listen-port=6881-6999',
+      '--bt-max-peers=120',
+      '--bt-request-peer-speed-limit=256K',
+      '--bt-tracker-connect-timeout=10',
+      '--bt-tracker-timeout=15'
+    );
+    if (task.sourceType === 'magnet') {
+      const trackers = await loadEffectiveMagnetTrackers();
+      args.push(`--bt-tracker=${trackers}`);
+    }
+  } else {
+    args.push(
+      '--max-connection-per-server=16',
+      '--split=16',
+      '--min-split-size=2M',
+      '--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    );
   }
   args.push(sourceUrl);
 
@@ -1439,6 +1523,7 @@ if (driveEnabled) {
 }
 await sendHeartbeat();
 await syncDriveServices();
+loadEffectiveMagnetTrackers().catch(() => {});
 setInterval(sampleSystemMetrics, 1000);
 connectProbeWs();
 scheduleProbePush();
