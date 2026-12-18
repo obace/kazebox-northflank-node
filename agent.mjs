@@ -919,7 +919,7 @@ async function collectFiles(dir, baseDir = dir) {
     if (ent.isDirectory()) {
       out.push(...(await collectFiles(full, baseDir)));
     } else if (ent.isFile()) {
-      if (ent.name.endsWith('.aria2')) continue;
+      if (ent.name.endsWith('.aria2') || ent.name === '.kzb-source.torrent') continue;
       const st = await fs.stat(full);
       out.push({
         fullPath: full,
@@ -1231,7 +1231,14 @@ async function runTask(task) {
     await fs.mkdir(taskDir, { recursive: true });
     console.log(`[task:${task.id}] Start ${task.sourceType}: ${task.sourceUrl} (target=${task.storageTarget || 'r2'})`);
 
-    if (task.sourceType === 'magnet') {
+    if (task.sourceType === 'torrent') {
+      if (!HAS_ARIA2) throw new Error('aria2c is not installed on this node for .torrent downloads');
+      if (!allowBt) throw new Error('BT/Torrent is disabled by node policy');
+      if (!task.torrentBase64) throw new Error('Missing torrent payload');
+      const torrentPath = path.join(taskDir, '.kzb-source.torrent');
+      await fs.writeFile(torrentPath, Buffer.from(task.torrentBase64, 'base64'));
+      await downloadWithAria2(task, taskDir, abortCtrl, torrentPath);
+    } else if (task.sourceType === 'magnet') {
       if (!HAS_ARIA2) throw new Error('aria2c is not installed on this node for Magnet/BT');
       if (!allowBt) throw new Error('BT/Magnet is disabled by node policy');
       await downloadWithAria2(task, taskDir, abortCtrl);
